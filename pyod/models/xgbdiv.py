@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+"""Explainability-Guided Diversity ensemble selection (XGBDiv).
+
+Port of the method described in "Explainability-Guided Diversity for
+Unsupervised Anomaly Detection Ensembles" (arXiv:2612.21927). The paper
+reports ensemble improvements on standard anomaly detection benchmarks;
+THIS PORT carries no performance measurements and is validated only on
+synthetic unit tests. Any performance claims belong to the paper, not to
+this implementation.
+
+Drafted with Claude via Remyx Outrider from a paper-derived brief.
+"""
+# License: BSD 2 clause
+
+import numpy as np
+from sklearn.base import clone
+from sklearn.utils import check_array
+from sklearn.utils.validation import check_is_fitted
+from sklearn.utils.validation import check_random_state
+
+# PyOD imports
+from .base import BaseDetector
+from ..utils.stat_models import pearsonr
+from ..utils.utility import check_detector
+from ..utils.utility import standardizer
+
+
+class XGBDiv(BaseDetector):
+    """Explainability-Guided Diversity for unsupervised outlier ensembles
+
+    XGBDiv is an unsupervised parallel outlier ensemble which selects which
+    ensemble members to combine by measuring explanation-based diversity:
+    detectors whose explanations (feature attributions of their anomaly
+    scores) disagree are treated as complementary, while detectors that
+    agree are treated as redundant. Members are ranked by a blend of their
+    mean explanation diversity to the rest of the pool and an unsupervised
+    quality proxy (stability of a detector's scores under subsampling), and
+    only the top-ranked members contribute to the combined score.
+
+    Method (closest available approximation of the paper's description; see
+    the deviations noted below):
+
+    1) Each base detector is fit on the training data and produces
+       standardized training scores.
+    2) A feature attribution vector is computed for every detector by
+       permutation importance on the detector's own decision function:
+       for each feature, the column is permuted once and the mean absolute
+       change in scores is recorded. (The paper describes explanation-based
+       diversity without fixing an attribution method; permutation
+       importance is the cheapest dependency-free choice -- no shap/lime.)
+    3) Pairwise explanation diversity is the cosine distance between
+       attribution vectors.
+    4) Each member receives a quality signal from stability under
+       subsampling: Pearson correlation between its scores on a subsample
+       from a model refit on that subsample and its scores from the model
+       fit on the full data, averaged over subsamples.
+    5) Members are ranked by ``diversity_weight * mean diversity +
+       (1 - diversity_weight) * quality`` and the top ``n_selected`` are
+       kept. At prediction time the selected members' standardized scores
+       are averaged (normalized aggregation).
+
+    See arXiv:2612.21927 for the method this port approximates.
+
+    Parameters
+    ----------
+    detector_list : List, length must be greater than 1
+        Base unsupervised outlier detectors from PyOD. (Note: requires fit
+        and decision_function methods)
+
+    n_selected : int, optional (default=None)
+        Number of ensemble members kept after selection. When None, half
+        of the detectors are kept (at least one).
+
+    diversity_weight : float in (0, 1), optional (default=0.5)
+        Blend factor between the diversity signal and the quality signal
+        when ranking members.
+
+    subsample_size : float in (0, 1), optional (default=0.8)
+        Proportion of training samples used in each stability subsample.
+
+    n_stability_subsamples : int, optional (default=3)
+        Number of subsamples used for the stability quality proxy.
+
+    random_state : RandomState, optional (default=None)
+        A random number generator instance to define the state of the
+        random permutations generator.
+
+    contamination : float in (0., 0.5), optional (default=0.1)
+        The amount of contamination of the data set, i.e.
+        the proportion of outliers in the data set. Used when fitting to
+        define the threshold on the decision function (0.1 by default).
+
+    Attributes
+    ----------
+    decision_scores_ : numpy array of shape (n_samples,)
+        The outlier scores of the training data.
+        The higher, the more abnormal. Outliers tend to have higher
+        scores. This value is available once the detector is fitted.
+
+    threshold_ : float
+        The threshold is based on ``contamination``. It is the
+        ``n_samples * contamination`` most abnormal samples in
+        ``decision_scores_``. The threshold is calculated for generating
+        binary outlier labels.
+
+    labels_ : numpy array of shape (n_samples,)
+        The binary labels of the training data. 0 stands for inliers
+        and 1 for outliers/anomalies. It is generated by applying
+        ``threshold_`` on ``decision_scores_``.
+
+    train_scores_ : numpy array of shape (n_samples, n_clf)
+        The standardized training scores of the base detectors.
+
+    selected_indices_ : numpy array of shape (n_selected,)
+        Indices (into ``detector_list``) of the members kept by the
+        explainability-guided selection.
+
+    explanation_diversity_ : numpy array of shape (n_clf, n_clf)
+        Pairwise cosine distances between the members' attribution
+        vectors.
+
+    member_quality_ : numpy array of shape (n_clf,)
+        Stability-under-subsampling quality signal per member.
+
+    Examples
+    --------
+    >>> from pyod.utils.data import generate_data
+    >>> from pyod.utils.utility import standardizer
+    >>> from pyod.models.xgbdiv import XGBDiv
+    >>> from pyod.models.lof import LOF
+    >>> X_train, y_train, X_test, y_test = generate_data(
+    ...     n_train=50, n_test=50,
+    ...     contamination=0.1, random_state=42)
+    >>> X_train, X_test = standardizer(X_train, X_test)
+    >>> detector_list = [LOF(), LOF(n_neighbors=25)]
+    >>> clf = XGBDiv(detector_list)
+    >>> clf.fit(X_train)
+    XGBDiv(...)
+    """
+
+    def __init__(self, detector_list, n_selected=None,
+                 diversity_weight=0.5, subsample_size=0.8,
+                 n_stability_subsamples=3, random_state=None,
+                 contamination=0.1):
+        super(XGBDiv, self).__init__(contamination=contamination)
+        self.detector_list = detector_list
+        self.n_clf = len(self.detector_list)
+        self.n_selected = n_selected
+        self.diversity_weight = diversity_weight
+        self.subsample_size = subsample_size
+        self.n_stability_subsamples = n_stability_subsamples
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        """Fit detector. y is ignored in unsupervised methods.
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The input samples.
+
+        y : Ignored
+            Not used, present for API consistency by convention.
+
+        Returns
+        -------
+        self : object
+            Fitted estimator.
+        """
+        # check detector_list
+        if len(self.detector_list) < 2:
+            raise ValueError("The detector list has less than 2 detectors.")
+
+        for detector in self.detector_list:
+            check_detector(detector)
+
+        # check random state and input
+        self.random_state = check_random_state(self.random_state)
+        X = check_array(X)
+        self._set_n_classes(y)
+        self.n_features_ = X.shape[1]
+
+        # resolve the number of members to keep
+        if self.n_selected is None:
+            self.n_selected_ = max(1, self.n_clf // 2)
+        else:
+            if not 1 <= self.n_selected <= self.n_clf:
+                raise ValueError(
+                    "n_selected must be in [1, len(detector_list)], "
+                    "got {0} for {1} detectors.".format(
+                        self.n_selected, self.n_clf))
+            self.n_selected_ = self.n_selected
+
+        if not 0 < self.subsample_size < 1:
+            raise ValueError(
+                "subsample_size must be in (0, 1), got {0}".format(
+                    self.subsample_size))
+
+        # fit each base detector and collect standardized train scores
+        train_scores = np.zeros([X.shape[0], self.n_clf])
+        for k, detector in enumerate(self.detector_list):
+            detector.fit(X)
+            train_scores[:, k] = detector.decision_scores_
+        self.train_scores_ = train_scores
+
+        # feature attributions of each detector's scores (permutation
+        # importance on the detector's own decision function)
+        self.attribution_matrix_ = np.zeros([self.n_clf, self.n_features_])
+        for k, detector in enumerate(self.detector_list):
+            self.attribution_matrix_[k, :] = self._compute_attribution(
+                detector, X)
+
+        # pairwise explanation diversity (cosine distance between
+        # attribution vectors)
+        self.explanation_diversity_ = \
+            self._explanation_diversity(self.attribution_matrix_)
+
+        # unsupervised quality proxy: stability under subsampling
+        self.member_quality_ = np.zeros([self.n_clf, ])
+        for k, detector in enumerate(self.detector_list):
+            self.member_quality_[k] = self._stability_quality(detector, X)
+
+        # rank members by blended diversity + quality signal and select
+        member_scores = self.diversity_weight * np.mean(
+            self.explanation_diversity_, axis=1) + \
+            (1 - self.diversity_weight) * self.member_quality_
+        self.member_scores_ = member_scores
+        self.selected_indices_ = np.argsort(member_scores)[
+            ::-1][:self.n_selected_]
+
+        # set decision scores and threshold
+        self.decision_scores_ = self._get_decision_scores(X)
+        self._process_decision_scores()
+
+        return self
+
+    def decision_function(self, X):
+        """Predict raw anomaly score of X using the fitted detector.
+
+        The anomaly score of an input sample is computed based on different
+        detector algorithms. For consistency, outliers are assigned with
+        larger anomaly scores.
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The training input samples. Sparse matrices are accepted only
+            if they are supported by the base estimator.
+
+        Returns
+        -------
+        anomaly_scores : numpy array of shape (n_samples,)
+            The anomaly score of the input samples.
+        """
+        # check whether model has been fit
+        check_is_fitted(self, ['train_scores_', 'selected_indices_',
+                               'n_features_'])
+
+        # check input array
+        X = check_array(X)
+        if self.n_features_ != X.shape[1]:
+            raise ValueError("Number of features of the model must "
+                             "match the input. Model n_features is {0} and "
+                             "input n_features is {1}."
+                             "".format(self.n_features_, X.shape[1]))
+
+        # get decision scores and return
+        decision_scores = self._get_decision_scores(X)
+        return decision_scores
+
+    def _get_decision_scores(self, X):
+        """ Helper function for getting outlier scores on test data X (note:
+        model must already be fit)
+
+        Parameters
+        ----------
+        X : numpy array, shape (n_samples, n_features)
+            Test data
+
+        Returns
+        -------
+        pred_scores_ens : numpy array, shape (n_samples,)
+            Outlier scores for test samples (normalized aggregation of the
+            selected members)
+        """
+        # calculate test scores
+        test_scores = np.zeros([X.shape[0], self.n_clf])
+        for k, detector in enumerate(self.detector_list):
+            test_scores[:, k] = detector.decision_function(X)
+
+        # generate standardized scores for the selected members only
+        _, test_scores_norm = standardizer(
+            self.train_scores_[:, self.selected_indices_],
+            test_scores[:, self.selected_indices_])
+
+        # normalized aggregation: average of the selected members
+        pred_scores_ens = np.mean(test_scores_norm, axis=1)
+        return pred_scores_ens
+
+    def _compute_attribution(self, detector, X):
+        """ Compute a feature attribution vector for a fitted detector by
+        permutation importance on its decision function (one permutation
+        per feature; mean absolute score change attributed to the feature)
+
+        Parameters
+        ----------
+        detector : PyOD detector
+            A base detector already fit on X
+
+        X : numpy array, shape (n_samples, n_features)
+            Training data
+
+        Returns
+        -------
+        attribution : numpy array, shape (n_features,)
+            Per-feature importance of the detector's anomaly scores
+        """
+        base_scores = detector.decision_function(X)
+        attribution = np.zeros([X.shape[1], ])
+        for j in range(X.shape[1]):
+            X_permuted = X.copy()
+            # a deterministic, detector-independent permutation per feature
+            # so identical detectors get identical attributions
+            X_permuted[:, j] = X_permuted[
+                np.random.RandomState(j).permutation(X.shape[0]), j]
+            permuted_scores = detector.decision_function(X_permuted)
+            attribution[j] = np.mean(np.abs(permuted_scores - base_scores))
+        return attribution
+
+    def _explanation_diversity(self, attribution_matrix):
+        """ Pairwise cosine distance between attribution vectors
+
+        Parameters
+        ----------
+        attribution_matrix : numpy array, shape (n_clf, n_features)
+            Per-detector feature attribution vectors
+
+        Returns
+        -------
+        diversity : numpy array, shape (n_clf, n_clf)
+            Matrix of cosine distances in [0, 1] (0 = identical
+            explanations, i.e. redundant members)
+        """
+        norms = np.linalg.norm(attribution_matrix, axis=1)
+        diversity = np.ones([self.n_clf, self.n_clf])
+        np.fill_diagonal(diversity, 0.0)
+        for i in range(self.n_clf):
+            for j in range(i + 1, self.n_clf):
+                if norms[i] == 0 and norms[j] == 0:
+                    distance = 0.0
+                elif norms[i] == 0 or norms[j] == 0:
+                    distance = 1.0
+                else:
+                    similarity = np.dot(attribution_matrix[i],
+                                        attribution_matrix[j]) / \
+                        (norms[i] * norms[j])
+                    distance = 1.0 - np.clip(similarity, -1.0, 1.0)
+                diversity[i, j] = distance
+                diversity[j, i] = distance
+        return diversity
+
+    def _stability_quality(self, detector, X):
+        """ Unsupervised quality proxy: stability of a detector's scores
+        under subsampling. Scores of a model refit on a random subsample
+        are correlated with the full-model scores on the same subsample
+
+        Parameters
+        ----------
+        detector : PyOD detector
+            A base detector already fit on X
+
+        X : numpy array, shape (n_samples, n_features)
+            Training data
+
+        Returns
+        -------
+        quality : float
+            Mean Pearson correlation over the stability subsamples
+        """
+        n_samples = X.shape[0]
+        n_sub_samples = max(2, int(n_samples * self.subsample_size))
+        quality = 0.0
+        for _ in range(self.n_stability_subsamples):
+            indices = self.random_state.choice(
+                n_samples, size=n_sub_samples, replace=False)
+            subsample_detector = clone(detector)
+            subsample_detector.fit(X[indices])
+            subsample_scores = subsample_detector.decision_function(
+                X[indices])
+            full_scores = detector.decision_function(X[indices])
+            quality += pearsonr(full_scores, subsample_scores)[0]
+        return quality / self.n_stability_subsamples
+
+    def __len__(self):
+        return len(self.detector_list)
+
+    def __getitem__(self, index):
+        return self.detector_list[index]
+
+    def __iter__(self):
+        return iter(self.detector_list)

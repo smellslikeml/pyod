@@ -1,0 +1,314 @@
+# -*- coding: utf-8 -*-
+"""Randomized PCA Forest for Unsupervised Outlier Detection (RPCA Forest).
+
+An ensemble of recursive randomized-PCA trees. At every internal node the
+data are projected onto ``n_components`` random PCA components and each
+component contributes a Laplace-sampled split threshold; a point follows the
+majority vote of the per-component comparisons. The outlier score of a query
+combines how high up the trees it stops (depth-based term, paper Eqs. 1-3)
+with its mean distance to the training points stored in the reached leaf.
+
+Reference implementation:
+https://github.com/mrajabinasab/Randomized-PCA-Forest-for-Outlier-Detection
+"""
+# Author: Remyx AI <noreply@remyx.ai>
+# License: BSD 2 clause
+
+import numpy as np
+from sklearn.decomposition import PCA
+from sklearn.utils import check_array, check_random_state
+from sklearn.utils.validation import check_is_fitted
+
+from .base import BaseDetector
+
+
+class _RPCTreeNode(object):
+    """A single node of a randomized PCA tree.
+
+    Internal nodes store the fitted PCA projection (mean, components) and
+    the Laplace-sampled per-component split thresholds. Leaves store the
+    training points that reached them, needed to compute the distance term
+    of the outlier score at prediction time.
+    """
+
+    __slots__ = ('depth', 'is_leaf', 'points', 'mean', 'components',
+                 'thresholds', 'left', 'right')
+
+    def __init__(self, depth):
+        self.depth = depth
+        self.is_leaf = False
+        self.points = None
+        self.mean = None
+        self.components = None
+        self.thresholds = None
+        self.left = None
+        self.right = None
+
+
+class RPCAForest(BaseDetector):
+    """Randomized PCA Forest for unsupervised outlier detection.
+
+    Builds ``n_estimators`` recursive PCA trees. At each internal node the
+    node's points are projected onto ``n_components`` randomized-PCA
+    components; for every component a split threshold is drawn from a
+    Laplace distribution centered on the projected mean with the projected
+    standard deviation as scale. A point goes to the left child if it falls
+    below the threshold on more than half of the components, otherwise to
+    the right child. Recursion stops when a node holds at most ``leaf_size``
+    points; that node becomes a leaf and stores its points.
+
+    The outlier score of a query is the product of two quantities averaged
+    over the forest (paper Eqs. 1-3):
+
+    - ``P(q) = 1 - depth(L_q) / max_depth(tree)``: outliers stop higher in
+      the tree, so smaller depth means a larger depth term;
+    - ``mu_dist(q)``: the mean Euclidean distance between the query and the
+      training points stored in the reached leaf ``L_q``. Leaves holding
+      fewer than two points contribute a distance of 0.
+
+    Parameters
+    ----------
+    n_estimators : int, optional (default=100)
+        The number of randomized PCA trees in the ensemble.
+
+    n_components : int, optional (default=5)
+        The number of randomized PCA components used at each internal node
+        for both the split decision and the threshold sampling.
+
+    leaf_size : int, optional (default=10)
+        The maximum number of points a node may hold before it is split.
+        Nodes with at most ``leaf_size`` points become leaves.
+
+    contamination : float in (0., 0.5), optional (default=0.1)
+        The amount of contamination of the data set, i.e. the proportion
+        of outliers in the data set. Used when fitting to define the
+        threshold on the decision function.
+
+    random_state : int, RandomState instance or None, optional (default=None)
+        If int, random_state is the seed used by the random number generator;
+        If RandomState instance, random_state is the random number generator;
+        If None, the random number generator is the RandomState instance used
+        by `np.random`. Controls both the Laplace threshold draws and the
+        randomized SVD projections.
+
+    Attributes
+    ----------
+    trees_ : list of _RPCTreeNode
+        The root nodes of the fitted randomized PCA trees.
+
+    max_depths_ : list of int
+        The maximum leaf depth reached during construction, one value per
+        tree. Used to normalize the depth term of the outlier score.
+
+    decision_scores_ : numpy array of shape (n_samples,)
+        The outlier scores of the training data.
+        The higher, the more abnormal. Outliers tend to have higher
+        scores. This value is available once the detector is fitted.
+
+    threshold_ : float
+        The threshold is based on ``contamination``. It is the
+        ``n_samples * contamination`` most abnormal samples in
+        ``decision_scores_``. The threshold is calculated for generating
+        binary outlier labels.
+
+    labels_ : numpy array of shape (n_samples,)
+        The binary labels of the training data. 0 stands for inliers
+        and 1 for outliers/anomalies. It is generated by applying
+        ``threshold_`` on ``decision_scores_``.
+    """
+
+    def __init__(self, n_estimators=100,
+                 n_components=5,
+                 leaf_size=10,
+                 contamination=0.1,
+                 random_state=None):
+        super(RPCAForest, self).__init__(contamination=contamination)
+        self.n_estimators = n_estimators
+        self.n_components = n_components
+        self.leaf_size = leaf_size
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        """Fit detector. y is ignored in unsupervised methods.
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The input samples.
+
+        y : Ignored
+            Not used, present for API consistency by convention.
+
+        Returns
+        -------
+        self : object
+            Fitted estimator.
+        """
+        X = check_array(X)
+        self._set_n_classes(y)
+
+        # all randomness (Laplace draws and randomized SVD) flows from the
+        # estimator's random_state through a single RandomState stream
+        random_state = check_random_state(self.random_state)
+
+        self.trees_ = []
+        self.max_depths_ = []
+        for _ in range(self.n_estimators):
+            tree, max_depth = self._build_tree(X, random_state)
+            self.trees_.append(tree)
+            self.max_depths_.append(max_depth)
+
+        # score the training data by traversing every tree per point
+        self.decision_scores_ = self._forest_scores(X)
+        self._process_decision_scores()
+        return self
+
+    def decision_function(self, X):
+        """Predict raw anomaly score of X using the fitted detector.
+
+        The anomaly score of an input sample is the product of the
+        depth-based term and the leaf-distance term averaged over the
+        forest. For consistency, outliers are assigned with larger
+        anomaly scores.
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The training input samples.
+
+        Returns
+        -------
+        anomaly_scores : numpy array of shape (n_samples,)
+            The anomaly score of the input samples.
+        """
+        check_is_fitted(self, ['decision_scores_', 'threshold_', 'labels_'])
+        X = check_array(X)
+        return self._forest_scores(X)
+
+    def _build_tree(self, X, random_state):
+        """Build a single randomized PCA tree iteratively (explicit stack).
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The training points of this tree.
+
+        random_state : RandomState instance
+            Shared random stream supplying the randomized SVD draws and the
+            Laplace split thresholds.
+
+        Returns
+        -------
+        tree : _RPCTreeNode
+            The root node of the built tree.
+
+        max_depth : int
+            The maximum leaf depth of the built tree.
+        """
+        root = _RPCTreeNode(0)
+        max_depth = 0
+        stack = [(root, X)]
+        while stack:
+            node, points = stack.pop()
+            n_samples, n_features = points.shape
+
+            # randomized SVD requires n_components < min(n_samples,
+            # n_features); nodes that cannot be split degenerate to leaves
+            if (n_samples <= self.leaf_size or
+                    self.n_components >= min(n_samples, n_features)):
+                node.is_leaf = True
+                node.points = points
+                max_depth = max(max_depth, node.depth)
+                continue
+
+            pca = PCA(n_components=self.n_components,
+                      svd_solver='randomized',
+                      random_state=random_state)
+            pca.fit(points)
+            node.mean = pca.mean_
+            node.components = pca.components_
+            projected = (points - node.mean) @ node.components.T
+
+            # s_u ~ Laplace(mean(projected[:, u]), std(projected[:, u]))
+            node.thresholds = random_state.laplace(
+                projected.mean(axis=0), projected.std(axis=0))
+
+            # majority vote: below the threshold on more than half of the
+            # components -> left child, otherwise right child
+            below_counts = (projected < node.thresholds).sum(axis=1)
+            left_mask = 2 * below_counts > self.n_components
+
+            if left_mask.all() or not left_mask.any():
+                # degenerate split (e.g. zero-variance projections) would
+                # strand all points in one child; make this node a leaf
+                node.is_leaf = True
+                node.points = points
+                max_depth = max(max_depth, node.depth)
+                continue
+
+            node.left = _RPCTreeNode(node.depth + 1)
+            node.right = _RPCTreeNode(node.depth + 1)
+            stack.append((node.left, points[left_mask]))
+            stack.append((node.right, points[~left_mask]))
+        return root, max_depth
+
+    def _traverse(self, tree, x):
+        """Route a single query down a tree until a leaf is reached.
+
+        Parameters
+        ----------
+        tree : _RPCTreeNode
+            The root node of a fitted tree.
+
+        x : numpy array of shape (n_features,)
+            The query point.
+
+        Returns
+        -------
+        leaf : _RPCTreeNode
+            The reached leaf.
+        """
+        node = tree
+        while not node.is_leaf:
+            projected = (x - node.mean) @ node.components.T
+            below_counts = np.count_nonzero(projected < node.thresholds)
+            node = node.left if 2 * below_counts > len(
+                node.thresholds) else node.right
+        return node
+
+    def _forest_scores(self, X):
+        """Compute the RPCA Forest outlier scores for a batch of points.
+
+        Parameters
+        ----------
+        X : numpy array of shape (n_samples, n_features)
+            The points to score.
+
+        Returns
+        -------
+        scores : numpy array of shape (n_samples,)
+            P(q) * mu_dist(q), both terms averaged over the trees.
+        """
+        n_samples = X.shape[0]
+        depth_term = np.zeros(n_samples)
+        dist_term = np.zeros(n_samples)
+        for tree, max_depth in zip(self.trees_, self.max_depths_):
+            depths = np.empty(n_samples, dtype=np.int64)
+            leaf_dists = np.zeros(n_samples)
+            for i in range(n_samples):
+                leaf = self._traverse(tree, X[i])
+                depths[i] = leaf.depth
+                if leaf.points.shape[0] >= 2:
+                    # leaves holding fewer than 2 points contribute 0
+                    leaf_dists[i] = np.mean(
+                        np.linalg.norm(leaf.points - X[i], axis=1))
+            if max_depth > 0:
+                depth_term += 1.0 - depths / max_depth
+            else:
+                # a tree that degenerated to a single leaf has no depth
+                # structure; the depth term saturates at 1
+                depth_term += 1.0
+            dist_term += leaf_dists
+        depth_term /= self.n_estimators
+        dist_term /= self.n_estimators
+        return depth_term * dist_term

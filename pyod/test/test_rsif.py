@@ -225,6 +225,46 @@ class TestRSIF(unittest.TestCase):
                                          timeout=300)
         assert (b'ok' in output)
 
+    def test_injected_outliers_separated(self):
+        """All far-from-center points carry the top scores (regression:
+        path-length normalization and the leaf harmonic correction)."""
+        rng = np.random.RandomState(0)
+        X = rng.rand(400, 3)
+        X[380:] += 5.0
+        clf = RSIF(n_estimators=50, random_state=42,
+                   contamination=0.05).fit(X)
+        top20 = np.argsort(-clf.decision_scores_)[:20]
+        assert_equal(sum(1 for i in top20 if i >= 380), 20)
+
+    def test_rare_category_outranks_normals(self):
+        """Regression: on mixed-modality data a rare category must be
+        scored above every normal point, i.e., the categorical column's
+        distance has to participate in tree splits."""
+        rng = np.random.RandomState(42)
+        n_samples = 150
+        col0 = rng.rand(n_samples)
+        col1 = rng.rand(n_samples)
+        cat = list(rng.choice(['a', 'b', 'c'], size=n_samples))
+        for i in range(n_samples - int(n_samples * 0.05), n_samples):
+            cat[i] = 'z'
+
+        clf = RSIF(distances=[None, None, hamming_distance],
+                   random_state=42).fit([col0, col1, cat])
+        scores = clf.decision_scores_
+        rare = np.array([c == 'z' for c in cat])
+        assert (scores[rare].min() > scores[~rare].max())
+
+    def test_column_forest_constant_column(self):
+        """A constant column never splits; the forest still fits and
+        scores come out of the per-column engine unchanged."""
+        n_samples = 60
+        col0 = np.random.RandomState(3).normal(size=n_samples)
+        constant = ['k'] * n_samples
+        clf = RSIF(distances=[None, hamming_distance],
+                   random_state=42).fit([col0, constant])
+        assert_equal(clf.decision_scores_.shape[0], n_samples)
+        assert (np.all(np.isfinite(clf.decision_scores_)))
+
 
 if __name__ == '__main__':
     unittest.main()

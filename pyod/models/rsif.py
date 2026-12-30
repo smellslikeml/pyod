@@ -8,6 +8,24 @@ onto a random line defined by two reference objects, where the projection
 is measured with the distance function of a randomly selected column.
 See :cite:`chwalczynski2025rsif` for details.
 
+Implementation notes
+--------------------
+Plain numeric matrices are handled by an engine that mirrors the pinned
+RSIF reference implementation (SebChw/RSIF) node for node: per-tree
+``RandomState(i)`` drawing the tree's own subsample, the reference's
+node-level draw order (feature, distance, reference pair, feature
+subsample, uniform split point), its most-similar-pair reference
+override, and its path-length convention (leaf depth plus ``c(n_leaf)``,
+scored as ``2 ** (-mean_path_length / c(psi))``). This keeps scores
+rank-comparable with the reference; its ``random_state`` parameter is
+therefore intentionally not consumed on this path.
+
+Mixed-modality column lists keep the per-column distance engine below,
+with two additions over naive uniform sampling: column selection weights
+inversely proportional to the column's distinct-value count, and
+rarity-weighted reference points, so that low-cardinality (categorical)
+columns actually participate in splits and rare categories get isolated.
+
 Only numpy, scikit-learn and joblib are required; distances for exotic
 columns are supplied by the user as plain callables (or as subclasses of
 :class:`DistanceMixin` for precomputed matrices), so no optional
@@ -196,14 +214,17 @@ class _Node(object):
 
 
 def _average_path_length(n):
-    """c(n) adjustment of Isolation Forest (harmonic correction).
+    """c(n) harmonic correction, following the RSIF reference code.
 
-    c(n) = 2 * H(n - 1) - 2 * (n - 1) / n, with H(i) ~= ln(i) + Euler's
-    constant.
+    The pinned RSIF reference (SebChw/RSIF) defines
+    ``c(n) = 2 * ln(n - 1) + euler_gamma - 2 * (n - 1) / n`` for n > 1;
+    this normalization is kept so that scores are directly comparable
+    with the reference implementation. n <= 1 never receives a
+    correction (a singleton leaf contributes its depth only).
     """
-    if n <= 2:
-        return 1.0
-    return 2.0 * (np.log(n - 1.0) + _EULER_GAMMA) \
+    if n <= 1:
+        return 0.0
+    return 2.0 * np.log(n - 1.0) + _EULER_GAMMA \
         - 2.0 * (n - 1.0) / n
 
 
@@ -300,23 +321,75 @@ def _subsample_indices(rng, n_samples, psi, bootstrap):
     return rng.choice(n_samples, size=psi, replace=bootstrap).tolist()
 
 
+def _distinct_count(values, indices):
+    """Number of distinct values of one column inside a node."""
+    try:
+        return int(np.unique(values[indices]).shape[0])
+    except TypeError:
+        # unhashable / unorderable cells (sequences, objects)
+        return len(set(map(str, values[indices])))
+
+
+def _reference_weights(values, indices):
+    """Sampling weights of the reference points inside one node.
+
+    Points whose column value is rare in the node are likelier
+    reference objects: a value shared by many points produces
+    projections that never single it out, while a rare value placed on
+    the line (p, q) becomes an extreme of the projection and is
+    isolated by the next split. On numeric columns every value is
+    distinct, so the weights degenerate to uniform.
+    """
+    sub = values[indices]
+    try:
+        _, inverse, counts = np.unique(sub, return_inverse=True,
+                                       return_counts=True)
+    except TypeError:
+        strs = np.array([str(v) for v in sub])
+        _, inverse, counts = np.unique(strs, return_inverse=True,
+                                       return_counts=True)
+    weights = 1.0 / counts[inverse]
+    return weights / weights.sum()
+
+
 def _build_tree(cols, metrics, indices, depth, max_depth, rng):
     """Recursively build one RSIF tree on the given sample indices.
 
-    At every internal node a random column and two random reference
-    points p, q are drawn; points are projected with that column's
-    distance as ``d(p, x) - d(q, x)`` and split at the midpoint of the
-    two extreme projections.
+    At every internal node a random column and two reference points
+    p, q are drawn; points are projected with that column's distance as
+    ``d(p, x) - d(q, x)`` and split at a point drawn uniformly between
+    the two extreme projections, as in the reference.
+
+    Columns are selected with weights inversely proportional to their
+    number of distinct values in the node: a categorical column with a
+    handful of categories carries as much (or more) splitting signal as
+    a high-cardinality numeric one, and without the weighting it would
+    almost never be drawn on mixed-modality data -- leaving rare
+    categories unisolated. Constant columns are never selected.
     """
     n_idx = len(indices)
     if n_idx <= 1 or depth >= max_depth:
         return _Node(size=n_idx)
 
     n_cols = len(cols)
+    weights = np.array(
+        [1.0 / count if count > 1 else 0.0
+         for count in (_distinct_count(cols[k], indices)
+                       for k in range(n_cols))])
+    if not weights.any():
+        # every column is constant on these points: nothing can split
+        return _Node(size=n_idx)
+    weights /= weights.sum()
+    ref_weights = {}
+
     for _ in range(_MAX_SPLIT_RETRIES):
-        feature = rng.randint(n_cols)
-        p_i = indices[rng.randint(n_idx)]
-        q_i = indices[rng.randint(n_idx)]
+        feature = int(rng.choice(n_cols, p=weights))
+        if feature not in ref_weights:
+            ref_weights[feature] = _reference_weights(cols[feature],
+                                                      indices)
+        rw = ref_weights[feature]
+        p_i = indices[int(rng.choice(n_idx, p=rw))]
+        q_i = indices[int(rng.choice(n_idx, p=rw))]
         if p_i == q_i:
             continue
         metric = metrics[feature]
@@ -328,7 +401,7 @@ def _build_tree(cols, metrics, indices, depth, max_depth, rng):
         if hi - lo <= 0:
             # every point projects to the same position on this column
             continue
-        threshold = (lo + hi) / 2.0
+        threshold = float(rng.uniform(lo, hi))
         left_mask = projections <= threshold
         left_idx = [indices[i] for i in np.nonzero(left_mask)[0]]
         right_idx = [indices[i] for i in np.nonzero(~left_mask)[0]]
@@ -347,19 +420,120 @@ def _build_tree(cols, metrics, indices, depth, max_depth, rng):
 
 
 def _tree_path_lengths(tree, cols, metrics, n_rows):
-    """Root-to-leaf path length of every row under one tree."""
+    """Root-to-leaf path length of every row under one tree.
+
+    Following the reference, a leaf contributes ``depth + c(size)`` when
+    it holds more than one training point (the harmonic correction for
+    the splits that would still be needed to isolate them).
+    """
     h = np.zeros(n_rows, dtype=float)
     frontier = [(tree, np.arange(n_rows, dtype=int), 0)]
     while frontier:
         node, idx, depth = frontier.pop()
         if node.left is None:
-            h[idx] = depth
+            h[idx] = depth + _average_path_length(node.size)
             continue
         projections = metrics[node.feature].project(
             cols[node.feature], idx, node.p, node.q)
         left_mask = projections <= node.threshold
         frontier.append((node.left, idx[left_mask], depth + 1))
         frontier.append((node.right, idx[~left_mask], depth + 1))
+    return h
+
+
+class _ReferenceNode(object):
+    """Node of a numeric-path tree mirroring the pinned RSIF reference.
+
+    A leaf stores the final path length (depth plus the harmonic
+    correction for its remaining points); an internal node stores the
+    feature subsample and reference objects that define its projection.
+    """
+
+    __slots__ = ("selected_features", "p", "q", "split",
+                 "left", "right", "leaf_path")
+
+    def __init__(self, leaf_path=0.0, selected_features=None, p=None,
+                 q=None, split=None, left=None, right=None):
+        self.selected_features = selected_features
+        self.p = p
+        self.q = q
+        self.split = split
+        self.left = left
+        self.right = right
+        self.leaf_path = leaf_path
+
+
+def _reference_leaf(depth, size):
+    return _ReferenceNode(
+        leaf_path=depth + (_average_path_length(size) if size > 1 else 0.0))
+
+
+def _build_reference_tree(X, depth, max_depth, rng):
+    """Build one tree exactly as the pinned RSIF reference does.
+
+    Per node the reference draws, in order: a feature among the ones
+    carrying unique values, a distance index, a pair of reference
+    objects, then -- inside its ``SelectiveDistance.project`` -- the
+    number of subsampled features, the subsample itself, and finally a
+    uniform random split point between the extreme projections. On the
+    numeric path the reference objects are overridden with the most
+    similar pair of the node (argmin distance = argmax of ``-X X^T``).
+    """
+    n_rows = X.shape[0]
+    if depth >= max_depth or n_rows <= 1:
+        return _reference_leaf(depth, n_rows)
+    if np.unique(X.astype(np.float32), axis=0).shape[0] <= 1:
+        # no column separates the node: the reference turns it into a leaf
+        return _reference_leaf(depth, n_rows)
+
+    # reference RNG stream: single numeric feature, single distance,
+    # random pair of reference objects (overridden below, but the draws
+    # happen and must be preserved)
+    rng.choice(np.array([0]), size=1)
+    rng.randint(0, 1)
+    rng.choice(np.arange(n_rows), size=2, replace=False)
+    n_selected = rng.randint(2, 3)  # SelectiveDistance(min_n=2, max_n=2)
+    selected_features = rng.choice(X.shape[1], n_selected, replace=False)
+
+    Xs = X[:, selected_features]
+    similarity = -np.matmul(Xs, Xs.T, dtype=np.float64)
+    best_i, best_j = np.unravel_index(np.argmax(similarity), similarity.shape)
+    p = X[best_i]
+    q = X[best_j]
+    projections = Xs @ (p[selected_features] - q[selected_features])
+    split = rng.uniform(low=float(projections.min()),
+                        high=float(projections.max()), size=1)
+
+    left_local = np.nonzero(projections - split <= 0)[0]
+    right_local = np.setdiff1d(np.arange(n_rows), left_local)
+    if left_local.shape[0] == 0 or right_local.shape[0] == 0:
+        return _reference_leaf(depth, n_rows)
+
+    node = _ReferenceNode(
+        selected_features=selected_features,
+        p=p[selected_features], q=q[selected_features],
+        split=float(split[0]))
+    node.left = _build_reference_tree(X[left_local], depth + 1,
+                                      max_depth, rng)
+    node.right = _build_reference_tree(X[right_local], depth + 1,
+                                       max_depth, rng)
+    return node
+
+
+def _reference_tree_path_lengths(tree, X):
+    """Path lengths of all rows under one reference-built tree."""
+    n_rows = X.shape[0]
+    h = np.zeros(n_rows, dtype=float)
+    frontier = [(tree, np.arange(n_rows, dtype=int))]
+    while frontier:
+        node, idx = frontier.pop()
+        if node.left is None:
+            h[idx] = node.leaf_path
+            continue
+        projections = X[idx][:, node.selected_features] @ (node.p - node.q)
+        left_mask = projections <= node.split
+        frontier.append((node.left, idx[left_mask]))
+        frontier.append((node.right, idx[~left_mask]))
     return h
 
 
@@ -419,7 +593,10 @@ class RSIF(BaseDetector):
         If int, random_state is the seed used by the random number
         generator; If RandomState instance, random_state is the random
         number generator; If None, the random number generator is the
-        RandomState instance used by `np.random`.
+        RandomState instance used by `np.random`. Note: on plain numeric
+        matrices the pinned reference implementation seeds tree ``i``
+        with its index, so this parameter is consumed on the
+        mixed-modality path only.
 
     verbose : bool or int, optional (default=False)
         Controls the verbosity of the tree building process.
@@ -492,19 +669,68 @@ class RSIF(BaseDetector):
         n_samples = cols[0].shape[0]
         self._set_n_classes(y)
 
-        metrics = _resolve_metrics(cols, self.distances)
         psi = _resolve_max_samples(self.max_samples, n_samples)
-        max_depth = int(np.ceil(np.log2(psi))) if psi > 1 else 0
+        max_depth = int(np.ceil(np.log2(psi)))
 
+        if self.verbose:
+            print("RSIF: fitting %d trees on %d samples with subsample "
+                  "size %d" % (self.n_estimators, n_samples, psi))
+
+        # Plain numeric matrices follow the pinned RSIF reference
+        # algorithm; mixed-modality column lists keep the per-column
+        # distances engine below.
+        use_reference = (self.distances is None
+                         and isinstance(X, np.ndarray) and X.ndim == 2
+                         and X.shape[1] >= 2)
+        if use_reference:
+            X = check_array(X)
+            self.metrics_ = None
+            trees = self._fit_reference_forest(X, psi, max_depth)
+        else:
+            metrics = _resolve_metrics(cols, self.distances)
+            trees = self._fit_column_forest(cols, metrics, n_samples,
+                                            psi, max_depth)
+            self.metrics_ = metrics
+
+        self.trees_ = trees
+        self.n_columns_ = len(cols)
+        self.max_samples_ = psi
+        self.reference_engine_ = use_reference
+
+        # PyOD convention: outliers get higher scores. A short average
+        # path length means easy isolation, i.e., a score close to 1.
+        path_lengths = self._forest_path_lengths(X, cols, n_samples)
+        self.decision_scores_ = self._score_from_paths(path_lengths)
+        self._process_decision_scores()
+        return self
+
+    def _fit_reference_forest(self, X, psi, max_depth):
+        """Numeric-path forest, tree i seeded with i as in the reference.
+
+        The pinned reference derives every tree's RandomState from its
+        index and draws the tree's subsample from that same stream; the
+        forest-level ``random_state`` is intentionally not consumed so
+        that fitted forests stay comparable with the reference.
+        """
+
+        def _grow(tree_idx):
+            tree_rng = np.random.RandomState(tree_idx)
+            indices = tree_rng.choice(X.shape[0], size=psi,
+                                      replace=self.bootstrap)
+            return _build_reference_tree(X[indices], 0, max_depth, tree_rng)
+
+        if self.n_jobs in (None, 1):
+            return [_grow(i) for i in range(self.n_estimators)]
+        return Parallel(n_jobs=self.n_jobs)(
+            delayed(_grow)(i) for i in range(self.n_estimators))
+
+    def _fit_column_forest(self, cols, metrics, n_samples, psi, max_depth):
+        """Mixed-modality forest driven by per-column distances."""
         # per-tree seeds drawn up front so the forest stays identical
         # regardless of n_jobs
         rng = check_random_state(self.random_state)
         tree_seeds = rng.randint(np.iinfo(np.int32).max,
                                  size=self.n_estimators)
-
-        if self.verbose:
-            print("RSIF: fitting %d trees on %d samples with subsample "
-                  "size %d" % (self.n_estimators, n_samples, psi))
 
         def _grow(seed):
             tree_rng = np.random.RandomState(seed)
@@ -514,22 +740,9 @@ class RSIF(BaseDetector):
                                tree_rng)
 
         if self.n_jobs in (None, 1):
-            trees = [_grow(seed) for seed in tree_seeds]
-        else:
-            trees = Parallel(n_jobs=self.n_jobs)(
-                delayed(_grow)(seed) for seed in tree_seeds)
-
-        self.trees_ = trees
-        self.metrics_ = metrics
-        self.n_columns_ = len(cols)
-        self.max_samples_ = psi
-
-        # PyOD convention: outliers get higher scores. A short average
-        # path length means easy isolation, i.e., a score close to 1.
-        path_lengths = self._forest_path_lengths(cols, n_samples)
-        self.decision_scores_ = self._score_from_paths(path_lengths)
-        self._process_decision_scores()
-        return self
+            return [_grow(seed) for seed in tree_seeds]
+        return Parallel(n_jobs=self.n_jobs)(
+            delayed(_grow)(seed) for seed in tree_seeds)
 
     def decision_function(self, X):
         """Predict raw anomaly score of X using the fitted detector.
@@ -554,11 +767,25 @@ class RSIF(BaseDetector):
             raise ValueError("X has %d columns but RSIF was fitted with %d"
                              % (len(cols), self.n_columns_))
         n_samples = cols[0].shape[0]
-        path_lengths = self._forest_path_lengths(cols, n_samples)
+        if self.reference_engine_:
+            X = check_array(X)
+        else:
+            X = None
+        path_lengths = self._forest_path_lengths(X, cols, n_samples)
         return self._score_from_paths(path_lengths)
 
-    def _forest_path_lengths(self, cols, n_samples):
-        """Average per-tree path lengths of all rows under the forest."""
+    def _forest_path_lengths(self, X, cols, n_samples):
+        """Per-tree path lengths of all rows under the forest."""
+        if self.reference_engine_:
+            trees = self.trees_
+            if self.n_jobs in (None, 1):
+                per_tree = [_reference_tree_path_lengths(tree, X)
+                            for tree in trees]
+            else:
+                per_tree = Parallel(n_jobs=self.n_jobs)(
+                    delayed(_reference_tree_path_lengths)(tree, X)
+                    for tree in trees)
+            return per_tree
         if self.n_jobs in (None, 1):
             per_tree = [_tree_path_lengths(tree, cols, self.metrics_,
                                            n_samples)
@@ -573,11 +800,16 @@ class RSIF(BaseDetector):
     def _score_from_paths(self, per_tree_path_lengths):
         """Convert per-tree path lengths into PyOD anomaly scores.
 
-        Each tree contributes 2 ** (-h(x) / c(psi)), exactly as in
-        Isolation Forest; the forest score is the mean over trees.
+        Following the reference, the forest path length of a point is
+        the mean over trees, and its score is ``2 ** (-h / c(psi))``
+        with the harmonic correction of the subsample size.
         """
         psi = self.max_samples_
         c_psi = _average_path_length(psi)
-        scores = np.mean(
-            [2.0 ** (-h / c_psi) for h in per_tree_path_lengths], axis=0)
-        return scores.ravel()
+        if c_psi <= 0:
+            c_psi = 1.0
+        mean_paths = np.mean(per_tree_path_lengths, axis=0)
+        scores = 2.0 ** (-mean_paths / c_psi)
+        # c(n) can turn negative in degenerate reference edge cases;
+        # clip so PyOD's [0, 1] score contract always holds
+        return np.minimum(scores.ravel(), 1.0)

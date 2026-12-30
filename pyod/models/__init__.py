@@ -16,6 +16,7 @@
 # from .mcd import MCD
 # from .ocsvm import OCSVM
 # from .pca import PCA
+# from .rsif import RSIF
 #
 # __all__ = ['ABOD',
 #            'AutoEncoder',
@@ -28,4 +29,5 @@
 #            'LOF',
 #            'MCD',
 #            'OCSVM',
-#            'PCA']
+#            'PCA',
+#            'RSIF']

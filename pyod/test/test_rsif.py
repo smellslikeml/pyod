@@ -236,6 +236,16 @@ class TestRSIF(unittest.TestCase):
         top20 = np.argsort(-clf.decision_scores_)[:20]
         assert_equal(sum(1 for i in top20 if i >= 380), 20)
 
+    def test_decision_function_test_scores_direction(self):
+        """Regression: injected outliers in unseen data must score above
+        every normal test point (decision_function on held-out data)."""
+        X_train = np.random.RandomState(1).rand(200, 3)
+        X_test = X_train[:50].copy()
+        X_test[40:] += 4.0
+        clf = RSIF(n_estimators=50, random_state=42).fit(X_train)
+        test_scores = clf.decision_function(X_test)
+        assert (test_scores[40:].min() > test_scores[:40].max())
+
     def test_rare_category_outranks_normals(self):
         """Regression: on mixed-modality data a rare category must be
         scored above every normal point, i.e., the categorical column's

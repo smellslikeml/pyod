@@ -18,7 +18,13 @@ subsample, uniform split point), its most-similar-pair reference
 override, and its path-length convention (leaf depth plus ``c(n_leaf)``,
 scored as ``2 ** (-mean_path_length / c(psi))``). This keeps scores
 rank-comparable with the reference; its ``random_state`` parameter is
-therefore intentionally not consumed on this path.
+therefore intentionally not consumed on this path. One deliberate
+correction is applied: the most-similar-pair override always picks two
+*distinct* objects, where the reference's unrestricted argmax could
+return a self-pair (i == j), making p == q, degenerating every split
+of the node and collapsing it into a leaf -- a forest built that way
+carries almost no isolation structure and separates unseen points
+only weakly.
 
 Mixed-modality column lists keep the per-column distance engine below,
 with two additions over naive uniform sampling: column selection weights
@@ -497,6 +503,15 @@ def _build_reference_tree(X, depth, max_depth, rng):
 
     Xs = X[:, selected_features]
     similarity = -np.matmul(Xs, Xs.T, dtype=np.float64)
+    # a most-similar *pair* is two distinct objects; the reference's
+    # unrestricted argmax can return the diagonal (i == j), overriding
+    # p with q itself: every projection becomes 0, the split degenerates
+    # and the whole node collapses into a leaf, leaving the forest with
+    # almost no structure (on the decision_function regression below,
+    # 29 of 50 trees were single root leaves). Excluding self-pairs
+    # keeps the override in the spirit of the reference's pair
+    # strategies, which always select two distinct objects.
+    np.fill_diagonal(similarity, -np.inf)
     best_i, best_j = np.unravel_index(np.argmax(similarity), similarity.shape)
     p = X[best_i]
     q = X[best_j]

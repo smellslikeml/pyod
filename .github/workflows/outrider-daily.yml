@@ -5,8 +5,8 @@ name: Outrider daily (branch-mode, drafter)
 # Every dispatch accumulates repo intel; outrider-weekly-refine.yml
 # promotes one accumulated branch per week to a ready-for-review PR.
 #
-# Backend for this tier: agent=claude provider=anthropic
-# model=(provider default)
+# Backend for this tier: agent=claude provider=zai
+# model=glm-5.3
 
 on:
   schedule:
@@ -52,8 +52,8 @@ jobs:
           # This tier's backend, fixed: the drafter has no dispatch inputs —
           # it is cron-driven, and the refiner is what varies a run.
           agent: 'claude'
-          provider: 'anthropic'
-          model: ''
+          provider: 'zai'
+          model: 'glm-5.3'
           # Drafter defaults: accumulate intel, skip research (cost is
           # proportionate weekly, not at daily drafter frequency).
           maintain-state: 'true'

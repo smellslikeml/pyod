@@ -20,17 +20,13 @@ name: Outrider
 # value.
 #
 # Baked defaults (this repo's agent config): agent=claude
-# provider=anthropic model=(provider default) — a
+# provider=zai model=glm-5.3 — a
 # workflow_dispatch can override all three per run (that's how a two-tier
 # refiner dispatches its promotions).
 
 on:
   workflow_dispatch:
     inputs:
-      claude-timeout:
-        description: 'Wall-clock SECONDS per agent phase (preflight + implementation share the budget). The authorized spend bound for this dispatch — the trigger refuses to send it when this input is absent.'
-        required: false
-        default: '3600'
       agent:
         description: 'Which coding-agent CLI runs the implementation. A separate axis from provider, which picks the model. The action rejects an impossible pair up front and names the agent that does serve your provider.'
         type: choice
@@ -44,7 +40,7 @@ on:
         description: 'Which model backend to route the agent at. The action picks the matching secret, endpoint and auth style from its own registry.'
         type: choice
         required: false
-        default: 'anthropic'
+        default: 'zai'
         options:
           - anthropic
           - custom
@@ -168,17 +164,16 @@ jobs:
           # misconfiguration there is — a dispatch that changed `provider`
           # alone used to send the previous vendor's model id and fail on
           # "that model may not exist".
-          model: ${{ inputs.model || (inputs.provider == 'anthropic' && '' || '') }}
+          model: ${{ inputs.model || (inputs.provider == 'zai' && 'glm-5.3' || '') }}
           # Empty = the endpoint the action resolves for the provider. Set it
           # for a self-hosted model, a proxy, or an on-prem gateway.
           model-base-url: ${{ inputs['base-url'] }}
           # Per-phase wall-clock budget. Neither Codex nor R-CLI has a
-          # round cap, so this is their only spend bound. Dispatched via the
-          # claude-timeout input (default 3600) — W#4 2027-01-01: the baked
-          # literal silently replaced the authorized 1500s and the run had
-          # to be cancelled; the input is now declared AND forwarded so an
-          # authorized timeout survives the handoff.
-          agent-timeout: ${{ inputs.claude-timeout }}
+          # round cap, so this is their only spend bound. Baked rather than
+          # dispatched: the input budget is full (see MAIN_WORKFLOW_INPUTS).
+          # Must stay under the job's timeout-minutes or GitHub cancels the
+          # run before the branch is pushed.
+          agent-timeout: '3600'
           mode: ${{ inputs.mode }}
           pin-arxiv: ${{ inputs.pin-arxiv }}
           publish: ${{ inputs.publish }}

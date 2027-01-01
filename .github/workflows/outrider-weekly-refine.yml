@@ -233,8 +233,8 @@ jobs:
             --ref main \
             -f mode=recommend \
             -f agent=claude \
-            -f provider=anthropic \
-            -f model=claude-opus-4-8 \
+            -f provider=zai \
+            -f model=glm-5.3 \
             -f pin-arxiv="$ARXIV" \
             -f start-from-ref="$BRANCH" \
             -f lead-content="$GAP" \
